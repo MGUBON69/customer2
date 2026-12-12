@@ -1,0 +1,661 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Congratulation System (TV Auto Show - Full HD Firestore Free)</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
+    import {
+      getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged
+    } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
+    import {
+      getFirestore, collection, addDoc, onSnapshot,
+      query, orderBy, deleteDoc, doc, updateDoc, setDoc, serverTimestamp, limit
+    } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+
+    // ==========================================
+    // 1. ตั้งค่า Firebase (ใช้เฉพาะ Auth + Firestore ฟรี)
+    // ==========================================
+    const firebaseConfig = {
+      apiKey: "AIzaSyDqolBzmp4njAnzFZ3FD8WWu2Hab2Y96as",
+      authDomain: "report-eb3b7.firebaseapp.com",
+      projectId: "report-eb3b7",
+      messagingSenderId: "922628841408",
+      appId: "1:922628841408:web:448aa379668f577a233225"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+    const db = getFirestore(app);
+    const COLLECTION_NAME = "banners";
+
+    const TV_WIDTH = 1920;
+    const TV_HEIGHT = 1080;
+    const MAX_BASE64_CHARS = 960000;
+
+    let currentUser = null;
+    let isCoverMode = true;
+    let cursorHideTimer = null;
+
+    // ตัวแปรจัดการเพลง
+    const bgMusic = document.getElementById("bgMusic");
+    let isMusicPlaying = false;
+
+    function setStatusMessage(message, type = "info") {
+      const statusText = document.getElementById("statusText");
+      statusText.classList.remove("hidden", "text-amber-400", "text-emerald-400", "text-rose-400");
+
+      if (type === "error") {
+        statusText.classList.add("text-rose-400");
+      } else if (type === "success") {
+        statusText.classList.add("text-emerald-400");
+      } else {
+        statusText.classList.add("text-amber-400");
+      }
+
+      statusText.innerText = message;
+    }
+
+    function setAuthMessage(message, isError = true) {
+      const authStatus = document.getElementById("authStatus");
+      authStatus.classList.remove("hidden", "text-rose-400", "text-emerald-400");
+      authStatus.classList.add(isError ? "text-rose-400" : "text-emerald-400");
+      authStatus.innerText = message;
+    }
+
+    function formatFirebaseError(error, fallbackMessage) {
+      const code = error?.code ? `[${error.code}] ` : "";
+      const detail = error?.message || fallbackMessage;
+      return `${code}${detail}`;
+    }
+
+    function estimateBase64Kb(dataUrl = "") {
+      return Math.round((dataUrl.length * 0.75) / 1024);
+    }
+
+    // ==========================================
+    // ระบบ Login / Logout สำหรับ Admin
+    // ==========================================
+    window.loginAdmin = async function (event) {
+      event.preventDefault();
+      const emailInput = document.getElementById("adminEmail");
+      const passwordInput = document.getElementById("adminPassword");
+      const loginBtn = document.getElementById("loginBtn");
+
+      const email = emailInput.value.trim();
+      const password = passwordInput.value;
+
+      if (!email || !password) {
+        setAuthMessage("กรุณากรอกอีเมลและรหัสผ่านค่ะ", true);
+        return;
+      }
+
+      loginBtn.disabled = true;
+      setAuthMessage("กำลังเข้าสู่ระบบ...", false);
+
+      try {
+        await signInWithEmailAndPassword(auth, email, password);
+        passwordInput.value = "";
+        document.getElementById("authStatus").classList.add("hidden");
+      } catch (error) {
+        console.error("Login Error:", error);
+        setAuthMessage(`เข้าสู่ระบบไม่สำเร็จ: ${formatFirebaseError(error, "ตรวจสอบอีเมลหรือรหัสผ่าน")}`, true);
+      } finally {
+        loginBtn.disabled = false;
+      }
+    };
+
+    window.logoutAdmin = async function () {
+      try {
+        await signOut(auth);
+        setStatusMessage("ออกจากระบบเรียบร้อยแล้วค่ะ", "info");
+      } catch (error) {
+        console.error("Logout Error:", error);
+        alert(`ออกจากระบบไม่สำเร็จ:\n${formatFirebaseError(error, "ลองใหม่อีกครั้ง")}`);
+      }
+    };
+
+    onAuthStateChanged(auth, (user) => {
+      currentUser = user;
+      const loginCard = document.getElementById("loginCard");
+      const adminWorkspace = document.getElementById("adminWorkspace");
+      const userInfoBar = document.getElementById("userInfoBar");
+      const currentUserEmail = document.getElementById("currentUserEmail");
+
+      if (user) {
+        loginCard.classList.add("hidden");
+        adminWorkspace.classList.remove("hidden");
+        userInfoBar.classList.remove("hidden");
+        currentUserEmail.innerText = user.email || "Admin";
+      } else {
+        loginCard.classList.remove("hidden");
+        adminWorkspace.classList.add("hidden");
+        userInfoBar.classList.add("hidden");
+        currentUserEmail.innerText = "";
+      }
+    });
+
+    // ==========================================
+    // แปลงรูปเป็น Base64 (1920x1080 พร้อมพื้นหลังเบลอ)
+    // ==========================================
+    function prepareFirestoreBase64Image(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+
+        reader.onload = (event) => {
+          const img = new Image();
+          img.onload = () => {
+            const canvas = document.createElement("canvas");
+            canvas.width = TV_WIDTH;
+            canvas.height = TV_HEIGHT;
+            const ctx = canvas.getContext("2d");
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = "high";
+
+            const bgScale = Math.max(TV_WIDTH / img.width, TV_HEIGHT / img.height);
+            const bgW = img.width * bgScale;
+            const bgH = img.height * bgScale;
+            const bgX = (TV_WIDTH - bgW) / 2;
+            const bgY = (TV_HEIGHT - bgH) / 2;
+
+            ctx.save();
+            ctx.filter = "blur(36px) brightness(0.55)";
+            ctx.drawImage(img, bgX, bgY, bgW, bgH);
+            ctx.restore();
+
+            const fgScale = Math.min(TV_WIDTH / img.width, TV_HEIGHT / img.height);
+            const fgW = img.width * fgScale;
+            const fgH = img.height * fgScale;
+            const fgX = (TV_WIDTH - fgW) / 2;
+            const fgY = (TV_HEIGHT - fgH) / 2;
+
+            ctx.drawImage(img, fgX, fgY, fgW, fgH);
+
+            const qualities = [0.84, 0.76, 0.68, 0.58, 0.48];
+            for (const q of qualities) {
+              const dataUrl = canvas.toDataURL("image/jpeg", q);
+              if (dataUrl.length <= MAX_BASE64_CHARS) {
+                resolve({
+                  dataUrl,
+                  quality: q,
+                  sizeKb: estimateBase64Kb(dataUrl)
+                });
+                return;
+              }
+            }
+
+            reject(new Error("รายละเอียดของรูปภาพสูงมากจนขนาดเกินขีดจำกัดของเอกสาร Firestore ค่ะ"));
+          };
+
+          img.onerror = () => reject(new Error("ไม่สามารถอ่านไฟล์รูปภาพได้"));
+          img.src = event.target.result;
+        };
+
+        reader.onerror = () => reject(new Error("ไม่สามารถเปิดไฟล์จากเครื่องได้"));
+        reader.readAsDataURL(file);
+      });
+    }
+
+    // ==========================================
+    // 2. ฟังก์ชันฝั่งหลังบ้าน (Admin Functions)
+    // ==========================================
+    window.uploadImage = async function () {
+      if (!currentUser) {
+        alert("กรุณา Login บัญชี Admin ก่อนอัปโหลดรูปภาพค่ะ");
+        return;
+      }
+
+      const fileInput = document.getElementById("imageInput");
+      const uploadBtn = document.getElementById("uploadBtn");
+      const file = fileInput.files?.[0];
+
+      if (!file) {
+        setStatusMessage("กรุณาเลือกรูปภาพก่อนอัปโหลดค่ะ", "error");
+        alert("กรุณาเลือกรูปภาพก่อนอัปโหลดค่ะ");
+        return;
+      }
+
+      if (!file.type.startsWith("image/")) {
+        setStatusMessage("รองรับเฉพาะไฟล์รูปภาพเท่านั้นค่ะ", "error");
+        alert("กรุณาเลือกไฟล์ประเภทรูปภาพเท่านั้นค่ะ");
+        return;
+      }
+
+      uploadBtn.disabled = true;
+
+      try {
+        setStatusMessage("กำลังเรนเดอร์ภาพ Full HD (1920×1080) สำหรับจอทีวี...", "info");
+        const prepared = await prepareFirestoreBase64Image(file);
+
+        setStatusMessage(`กำลังบันทึกลง Cloud Firestore (~${prepared.sizeKb} KB) และส่งขึ้นจอทีวี...`, "info");
+        await addDoc(collection(db, COLLECTION_NAME), {
+          url: prepared.dataUrl,
+          fileName: file.name,
+          uploadedBy: currentUser.uid,
+          width: TV_WIDTH,
+          height: TV_HEIGHT,
+          quality: prepared.quality,
+          createdAt: serverTimestamp(),
+          updatedAt: Date.now()
+        });
+
+        fileInput.value = "";
+        setStatusMessage(`บันทึกสำเร็จ (${TV_WIDTH}×${TV_HEIGHT}, ~${prepared.sizeKb} KB)! ส่งขึ้นจอทีวีแล้วค่ะ`, "success");
+        alert("บันทึกสำเร็จ! รูปความละเอียด Full HD ถูกส่งขึ้นหน้าจอทีวีแล้วค่ะ");
+      } catch (error) {
+        console.error("Save Error:", error);
+        const errText = formatFirebaseError(error, "เกิดข้อผิดพลาดระหว่างบันทึกรูปภาพ");
+        setStatusMessage(`บันทึกไม่สำเร็จ: ${errText}`, "error");
+        alert(`เกิดข้อผิดพลาดระหว่างบันทึก:\n${errText}`);
+      } finally {
+        uploadBtn.disabled = false;
+      }
+    };
+
+    // ฟังก์ชันบันทึก URL เพลง
+    window.saveMusicUrl = async function() {
+      if (!currentUser) {
+        alert("กรุณา Login บัญชี Admin ก่อนบันทึกค่ะ");
+        return;
+      }
+      const url = document.getElementById("musicUrlInput").value.trim();
+      const saveBtn = document.getElementById("saveMusicBtn");
+      const statusText = document.getElementById("musicStatusText");
+      
+      saveBtn.disabled = true;
+      try {
+        await setDoc(doc(db, "settings", "tv_config"), {
+          musicUrl: url,
+          updatedAt: serverTimestamp()
+        }, { merge: true });
+        statusText.innerText = "บันทึกลิงก์เพลงเรียบร้อยแล้วค่ะ เพลงจะเล่นอัตโนมัติเมื่อเปิดหน้าจอทีวี";
+        statusText.classList.remove("hidden");
+        setTimeout(() => statusText.classList.add("hidden"), 4000);
+      } catch (error) {
+        console.error("Save Music Error:", error);
+        alert(`บันทึกไม่สำเร็จ: ${formatFirebaseError(error, "ลองใหม่อีกครั้ง")}`);
+      } finally {
+        saveBtn.disabled = false;
+      }
+    };
+
+    // โหลดตั้งค่าเพลงล่าสุดไปยัง Input และอัปเดตแหล่งเพลงบนหน้าจอทีวีแบบ Real-time
+    onSnapshot(doc(db, "settings", "tv_config"), (docSnap) => {
+      if (docSnap.exists()) {
+        const data = docSnap.data();
+        if (data.musicUrl) {
+          document.getElementById("musicUrlInput").value = data.musicUrl;
+          if (bgMusic.src !== data.musicUrl) {
+            bgMusic.src = data.musicUrl;
+            // หากกำลังอยู่ในโหมดแสดงผล ให้ลองเล่นเพลงทันทีเมื่อลิงก์เปลี่ยน
+            if (!document.getElementById("displaySection").classList.contains("hidden")) {
+              bgMusic.play().then(() => {
+                isMusicPlaying = true;
+                updateMusicBtn();
+              }).catch(e => console.log("Autoplay prevented on url change:", e));
+            }
+          }
+        }
+      }
+    });
+
+    const qAdmin = query(collection(db, COLLECTION_NAME), orderBy("updatedAt", "desc"));
+    onSnapshot(
+      qAdmin,
+      (snapshot) => {
+        const imageList = document.getElementById("imageList");
+        imageList.innerHTML = "";
+
+        if (snapshot.empty) {
+          imageList.innerHTML = `<p class="text-slate-500 col-span-full text-center py-8">ยังไม่มีรูปภาพในระบบ</p>`;
+          return;
+        }
+
+        snapshot.forEach((docSnap, index) => {
+          const data = docSnap.data();
+          const isCurrent = index === 0;
+          const imgSrc = data.url || "";
+          const resLabel = `${data.width || TV_WIDTH}×${data.height || TV_HEIGHT}`;
+          const sizeKb = estimateBase64Kb(imgSrc);
+
+          const card = document.createElement("div");
+          card.className = `bg-slate-900 rounded-2xl overflow-hidden border-2 shadow-lg transition ${
+            isCurrent ? "border-amber-500 shadow-amber-500/10" : "border-slate-800"
+          }`;
+          card.innerHTML = `
+            <div class="relative aspect-video bg-black">
+              <img src="${imgSrc}" alt="Banner image" class="w-full h-full object-cover" onerror="this.alt='โหลดรูปภาพไม่สำเร็จ'; this.classList.add('opacity-40');">
+              ${
+                isCurrent
+                  ? '<span class="absolute top-3 left-3 bg-amber-500 text-slate-950 text-xs font-bold px-3 py-1 rounded-full shadow animate-pulse">กำลังขึ้นจอทีวี (ล่าสุด)</span>'
+                  : ""
+              }
+              <span class="absolute bottom-2 right-2 bg-slate-950/80 text-slate-300 text-[11px] px-2.5 py-0.5 rounded-lg border border-white/10">
+                ${resLabel} · ~${sizeKb} KB
+              </span>
+            </div>
+            <div class="p-4 flex items-center justify-between gap-3">
+              <button onclick="window.showNow('${docSnap.id}')" class="flex-1 bg-slate-800 hover:bg-amber-500 hover:text-slate-950 text-slate-200 text-sm py-2 rounded-xl font-medium transition">
+                ${isCurrent ? "กำลังแสดงผลอยู่" : "สลับมาแสดงรูปนี้"}
+              </button>
+              <button onclick="window.deleteBanner('${docSnap.id}')" class="bg-red-500/10 hover:bg-red-500 text-red-400 hover:text-white text-sm px-4 py-2 rounded-xl transition">
+                ลบ
+              </button>
+            </div>
+          `;
+          imageList.appendChild(card);
+        });
+      },
+      (error) => {
+        console.error("Admin Snapshot Error:", error);
+        const errText = formatFirebaseError(error, "ไม่สามารถโหลดรายการรูปภาพได้");
+        setStatusMessage(`โหลดรายการไม่สำเร็จ: ${errText}`, "error");
+      }
+    );
+
+    window.showNow = async (id) => {
+      if (!currentUser) {
+        alert("กรุณา Login บัญชี Admin ก่อนสลับรูปภาพค่ะ");
+        return;
+      }
+
+      try {
+        await updateDoc(doc(db, COLLECTION_NAME, id), {
+          updatedAt: Date.now()
+        });
+        setStatusMessage("สลับรูปขึ้นหน้าจอทีวีเรียบร้อยแล้วค่ะ", "success");
+      } catch (err) {
+        console.error("Update Error:", err);
+        const errText = formatFirebaseError(err, "ไม่สามารถสลับรูปแสดงผลได้");
+        setStatusMessage(`สลับรูปไม่สำเร็จ: ${errText}`, "error");
+        alert(`สลับรูปไม่สำเร็จ:\n${errText}`);
+      }
+    };
+
+    window.deleteBanner = async (id) => {
+      if (!currentUser) {
+        alert("กรุณา Login บัญชี Admin ก่อนลบรูปภาพค่ะ");
+        return;
+      }
+
+      if (!confirm("ต้องการลบรูปภาพนี้ออกจากระบบใช่ไหมคะ?")) return;
+
+      try {
+        await deleteDoc(doc(db, COLLECTION_NAME, id));
+        setStatusMessage("ลบรูปภาพเรียบร้อยแล้วค่ะ", "success");
+      } catch (err) {
+        console.error("Delete Error:", err);
+        const errText = formatFirebaseError(err, "ไม่สามารถลบรูปภาพได้");
+        setStatusMessage(`ลบไม่สำเร็จ: ${errText}`, "error");
+        alert(`ลบไม่สำเร็จ:\n${errText}`);
+      }
+    };
+
+    // ==========================================
+    // 3. ฟังก์ชันฝั่งหน้าจอแสดงผลทีวี (TV Display Screen)
+    // ==========================================
+    const qDisplay = query(collection(db, COLLECTION_NAME), orderBy("updatedAt", "desc"), limit(1));
+    onSnapshot(
+      qDisplay,
+      (snapshot) => {
+        const displayImage = document.getElementById("displayImage");
+        const emptyState = document.getElementById("emptyState");
+
+        if (snapshot.empty) {
+          displayImage.removeAttribute("src");
+          displayImage.classList.add("opacity-0");
+          emptyState.innerText = "Waiting for image...";
+          emptyState.classList.remove("hidden");
+          return;
+        }
+
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data();
+          if (!data?.url) return;
+
+          if (displayImage.src === data.url && !displayImage.classList.contains("opacity-0")) return;
+
+          displayImage.classList.add("opacity-0");
+
+          setTimeout(() => {
+            displayImage.onload = () => {
+              emptyState.classList.add("hidden");
+              displayImage.classList.remove("opacity-0");
+            };
+            displayImage.onerror = () => {
+              emptyState.innerText = "โหลดรูปภาพไม่สำเร็จ";
+              emptyState.classList.remove("hidden");
+              displayImage.classList.add("opacity-0");
+            };
+            displayImage.src = data.url;
+          }, 300);
+        });
+      },
+      (error) => {
+        console.error("Display Snapshot Error:", error);
+        const emptyState = document.getElementById("emptyState");
+        emptyState.innerText = "เชื่อมต่อฐานข้อมูลไม่ได้";
+        emptyState.classList.remove("hidden");
+      }
+    );
+
+    window.toggleTvFitMode = () => {
+      const displayImage = document.getElementById("displayImage");
+      const fitBtn = document.getElementById("fitModeBtn");
+      isCoverMode = !isCoverMode;
+
+      if (isCoverMode) {
+        displayImage.classList.remove("object-contain");
+        displayImage.classList.add("object-cover");
+        fitBtn.innerText = "🖥️ โหมด: เต็มจอทีวี (Cover)";
+      } else {
+        displayImage.classList.remove("object-cover");
+        displayImage.classList.add("object-contain");
+        fitBtn.innerText = "📐 โหมด: ครบขอบไม่ตัด (Contain)";
+      }
+    };
+
+    function bindTvControlsVisibility() {
+      const displaySection = document.getElementById("displaySection");
+      const tvControls = document.getElementById("tvControls");
+
+      const showControlsTemporarily = () => {
+        tvControls.classList.remove("opacity-0", "pointer-events-none");
+        tvControls.classList.add("opacity-100");
+        displaySection.style.cursor = "default";
+
+        clearTimeout(cursorHideTimer);
+        cursorHideTimer = setTimeout(() => {
+          if (!displaySection.classList.contains("hidden")) {
+            tvControls.classList.remove("opacity-100");
+            tvControls.classList.add("opacity-0", "pointer-events-none");
+            displaySection.style.cursor = "none";
+          }
+        }, 3000);
+      };
+
+      displaySection.addEventListener("mousemove", showControlsTemporarily);
+      displaySection.addEventListener("click", showControlsTemporarily);
+      showControlsTemporarily();
+    }
+
+    // จัดการปุ่มเปิด/ปิดเพลง
+    window.toggleMusic = function() {
+      if (bgMusic.paused) {
+        bgMusic.play().then(() => {
+          isMusicPlaying = true;
+          updateMusicBtn();
+        }).catch(e => {
+          console.error("Play error:", e);
+          alert("ไม่สามารถเล่นเพลงได้ กรุณาตรวจสอบลิงก์หรือการอนุญาตของเบราว์เซอร์");
+        });
+      } else {
+        bgMusic.pause();
+        isMusicPlaying = false;
+        updateMusicBtn();
+      }
+    };
+
+    function updateMusicBtn() {
+      const btn = document.getElementById("musicToggleBtn");
+      if (isMusicPlaying) {
+        btn.innerHTML = "🔇 ปิดเสียง";
+        btn.classList.add("text-amber-400");
+      } else {
+        btn.innerHTML = "🔊 เปิดเสียง";
+        btn.classList.remove("text-amber-400");
+      }
+    }
+
+    window.toggleDisplayMode = (mode) => {
+      const adminSection = document.getElementById("adminSection");
+      const displaySection = document.getElementById("displaySection");
+
+      if (mode === "display") {
+        adminSection.classList.add("hidden");
+        displaySection.classList.remove("hidden");
+        bindTvControlsVisibility();
+        if (!document.fullscreenElement) {
+          document.documentElement.requestFullscreen().catch(() => {});
+        }
+        // พยายามเล่นเพลงเมื่อเข้าสู่โหมดแสดงผล (การคลิกปุ่มนี้ถือเป็น User Interaction จึงผ่านกฎ Autoplay ของเบราว์เซอร์)
+        if (bgMusic.src) {
+          bgMusic.play().then(() => {
+            isMusicPlaying = true;
+            updateMusicBtn();
+          }).catch(e => {
+            console.log("Autoplay prevented until user interaction:", e);
+          });
+        }
+      } else {
+        clearTimeout(cursorHideTimer);
+        displaySection.style.cursor = "default";
+        displaySection.classList.add("hidden");
+        adminSection.classList.remove("hidden");
+        if (document.fullscreenElement) {
+          document.exitFullscreen().catch(() => {});
+        }
+        // หยุดเพลงเมื่อกลับหน้า Admin (หรือจะลบออกถ้าต้องการให้เล่นต่อเนื่อง)
+        bgMusic.pause();
+        isMusicPlaying = false;
+        updateMusicBtn();
+      }
+    };
+  </script>
+
+  <style>
+    .fade-transition { transition: opacity 0.6s ease-in-out; }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen">
+
+  <!-- Audio Element for Background Music (ซ่อนอยู่) -->
+  <audio id="bgMusic" loop></audio>
+
+  <!-- Admin Panel -->
+  <div id="adminSection" class="max-w-6xl mx-auto p-6 md:p-10">
+    <div class="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-8 border-b border-slate-800 pb-6">
+      <div>
+        <h1 class="text-3xl font-bold text-amber-400">Admin Panel : TV Auto Show</h1>
+        <p class="text-slate-400 text-sm mt-1">เก็บลง Firestore โดยตรง (ฟรี 100%) ความละเอียด Full HD 1920×1080</p>
+      </div>
+      <div class="flex flex-wrap items-center gap-3">
+        <div id="userInfoBar" class="hidden items-center gap-3 bg-slate-900 border border-slate-800 px-4 py-2 rounded-2xl text-sm">
+          <span class="text-slate-400">ผู้ใช้งาน:</span>
+          <span id="currentUserEmail" class="text-amber-300 font-medium"></span>
+          <button onclick="window.logoutAdmin()" class="text-rose-400 hover:text-rose-300 font-semibold ml-1">
+            ออกจากระบบ
+          </button>
+        </div>
+        <button onclick="window.toggleDisplayMode('display')" class="bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-bold px-5 py-3 rounded-2xl transition shadow-lg shadow-emerald-600/20 flex items-center gap-2">
+          📺 เปิดหน้าจอทีวี
+        </button>
+      </div>
+    </div>
+
+    <!-- Login Card -->
+    <div id="loginCard" class="max-w-md mx-auto bg-slate-900 p-6 md:p-8 rounded-3xl border border-slate-800 shadow-2xl">
+      <h2 class="text-xl font-bold text-amber-300 mb-2">เข้าสู่ระบบผู้ดูแล (Admin Login)</h2>
+      <p class="text-slate-400 text-sm mb-5">กรุณาใช้อีเมลและรหัสผ่านที่สร้างไว้ใน Firebase Authentication เพื่อจัดการรูปภาพ</p>
+      <form onsubmit="window.loginAdmin(event)" class="space-y-4">
+        <div>
+          <label class="block text-sm text-slate-300 mb-1.5">อีเมล (Email)</label>
+          <input type="email" id="adminEmail" required placeholder="admin@example.com"
+                 class="w-full bg-slate-950 border border-slate-800 focus:border-amber-500 rounded-xl px-4 py-3 text-sm text-slate-100 outline-none transition">
+        </div>
+        <div>
+          <label class="block text-sm text-slate-300 mb-1.5">รหัสผ่าน (Password)</label>
+          <input type="password" id="adminPassword" required placeholder="••••••••"
+                 class="w-full bg-slate-950 border border-slate-800 focus:border-amber-500 rounded-xl px-4 py-3 text-sm text-slate-100 outline-none transition">
+        </div>
+        <button type="submit" id="loginBtn" class="w-full bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold py-3 rounded-xl transition shadow-lg shadow-amber-500/20 disabled:opacity-50">
+          เข้าสู่ระบบ Admin
+        </button>
+      </form>
+      <p id="authStatus" class="text-sm mt-3 hidden font-medium"></p>
+    </div>
+
+    <!-- Admin Workspace -->
+    <div id="adminWorkspace" class="hidden">
+      
+      <!-- ส่วนตั้งค่าเพลง -->
+      <div class="bg-slate-900 p-6 md:p-8 rounded-3xl border border-slate-800 mb-10 shadow-2xl">
+        <h2 class="text-xl font-semibold mb-3 text-amber-300">🎵 ตั้งค่าเพลงพื้นหลัง (Background Music)</h2>
+        <div class="flex flex-col sm:flex-row gap-4 items-center">
+          <input type="text" id="musicUrlInput" placeholder="วางลิงก์ไฟล์เพลง .mp3 โดยตรงที่นี่ (เช่น https://example.com/song.mp3)"
+                 class="w-full bg-slate-950 border border-slate-800 focus:border-amber-500 rounded-xl px-4 py-3 text-sm text-slate-100 outline-none transition">
+          <button onclick="window.saveMusicUrl()" id="saveMusicBtn" class="w-full sm:w-auto bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-8 py-3.5 rounded-2xl transition whitespace-nowrap shadow-lg shadow-emerald-600/20 disabled:opacity-50">
+            บันทึกเพลง
+          </button>
+        </div>
+        <p class="text-xs text-slate-400 mt-3">
+          💡 หมายเหตุ: ควรใช้ลิงก์ไฟล์เสียงโดยตรง (.mp3) จากแหล่งที่เชื่อถือได้ เพื่อหลีกเลี่ยงปัญหาขนาดไฟล์เกินขีดจำกัด 1MB ของเอกสาร Firestore
+        </p>
+        <p id="musicStatusText" class="text-sm text-emerald-400 mt-2 hidden font-medium"></p>
+      </div>
+
+      <!-- ส่วนอัปโหลดรูป -->
+      <div class="bg-slate-900 p-6 md:p-8 rounded-3xl border border-slate-800 mb-10 shadow-2xl">
+        <h2 class="text-xl font-semibold mb-3 text-amber-300">อัปโหลดรูปภาพใหม่ (Full HD 1920×1080)</h2>
+        <div class="flex flex-col sm:flex-row gap-4 items-center">
+          <input type="file" id="imageInput" accept="image/*"
+                 class="block w-full text-sm text-slate-400 file:mr-4 file:py-3 file:px-6 file:rounded-xl file:border-0 file:font-semibold file:bg-amber-500 file:text-slate-950 hover:file:bg-amber-400 cursor-pointer bg-slate-950 rounded-2xl border border-slate-800">
+          <button onclick="window.uploadImage()" id="uploadBtn" class="w-full sm:w-auto bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-8 py-3.5 rounded-2xl transition whitespace-nowrap shadow-lg shadow-amber-500/20 disabled:opacity-50 disabled:cursor-not-allowed">
+            อัปโหลด & แสดงผลเลย
+          </button>
+        </div>
+        <p class="text-xs text-slate-400 mt-3">
+          ระบบจะแปลงรูปเป็น Full HD 16:9 (1920×1080) พร้อมพื้นหลังเบลอและปรับคุณภาพให้อัตโนมัติให้อยู่ในขีดจำกัดเอกสาร Cloud Firestore (ฟรี ไม่ใช้ Storage)
+        </p>
+        <p id="statusText" class="text-sm text-amber-400 mt-3 hidden font-medium"></p>
+      </div>
+
+      <h2 class="text-2xl font-semibold mb-6 text-slate-200">รายการรูปภาพทั้งหมด</h2>
+      <div id="imageList" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6"></div>
+    </div>
+  </div>
+
+  <!-- TV Display Screen -->
+  <div id="displaySection" class="hidden fixed inset-0 w-screen h-screen bg-black flex items-center justify-center overflow-hidden select-none">
+    <img id="displayImage" src="" alt="TV Display Screen" class="w-screen h-screen object-cover fade-transition opacity-0">
+    <div id="emptyState" class="absolute text-slate-600 text-2xl md:text-4xl font-light tracking-widest uppercase">
+      Waiting for image...
+    </div>
+
+    <div id="tvControls" class="absolute bottom-6 right-6 flex items-center gap-3 transition-opacity duration-300">
+      <button id="musicToggleBtn" onclick="window.toggleMusic()" class="bg-slate-900/80 hover:bg-slate-800 text-white backdrop-blur-md px-4 py-2.5 rounded-xl text-sm border border-white/15 transition shadow-xl flex items-center gap-2">
+        🔊 เปิดเสียง
+      </button>
+      <button id="fitModeBtn" onclick="window.toggleTvFitMode()" class="bg-slate-900/80 hover:bg-slate-800 text-white backdrop-blur-md px-4 py-2.5 rounded-xl text-sm border border-white/15 transition shadow-xl">
+        🖥️ โหมด: เต็มจอทีวี (Cover)
+      </button>
+      <button onclick="window.toggleDisplayMode('admin')" class="bg-white/15 hover:bg-white/30 text-white backdrop-blur-md px-5 py-2.5 rounded-xl text-sm border border-white/15 transition shadow-xl">
+        ⚙️ กลับหน้า Admin
+      </button>
+    </div>
+  </div>
+
+</body>
+</html>
