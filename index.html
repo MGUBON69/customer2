@@ -16,7 +16,7 @@
     } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
     // ==========================================
-    // 1. ตั้งค่า Firebase (ใช้เฉพาะ Auth + Firestore ฟรี)
+    // 1. ตั้งค่า Firebase + GitHub เพลง
     // ==========================================
     const firebaseConfig = {
       apiKey: "AIzaSyDqolBzmp4njAnzFZ3FD8WWu2Hab2Y96as",
@@ -24,6 +24,14 @@
       projectId: "report-eb3b7",
       messagingSenderId: "922628841408",
       appId: "1:922628841408:web:448aa379668f577a233225"
+    };
+
+    const GITHUB_MUSIC_CONFIG = {
+      owner: "MGUBON69",
+      repo: "customer2",
+      branch: "main",
+      path: "", // หากเก็บไฟล์เพลงในโฟลเดอร์ย่อย เช่น "music" ให้แก้เป็น "music"
+      preferGitHubPages: false // เปลี่ยนเป็น true หากเปิดใช้งาน GitHub Pages สำหรับ Repo นี้แล้ว
     };
 
     const app = initializeApp(firebaseConfig);
@@ -38,10 +46,35 @@
     let currentUser = null;
     let isCoverMode = true;
     let cursorHideTimer = null;
+    let savedMusicUrlFromDb = "";
 
     // ตัวแปรจัดการเพลง
     const bgMusic = document.getElementById("bgMusic");
     let isMusicPlaying = false;
+
+    function normalizeAudioUrl(rawUrl = "") {
+      const trimmed = rawUrl.trim();
+      if (!trimmed) return "";
+      try {
+        return encodeURI(trimmed);
+      } catch {
+        return trimmed.replaceAll(" ", "%20");
+      }
+    }
+
+    function buildGitHubAudioUrl(fileName, downloadUrl = "") {
+      const cleanPath = GITHUB_MUSIC_CONFIG.path
+        ? `${GITHUB_MUSIC_CONFIG.path.replace(/^\/+|\/+$/g, "")}/${fileName}`
+        : fileName;
+
+      if (GITHUB_MUSIC_CONFIG.preferGitHubPages) {
+        return `https://${GITHUB_MUSIC_CONFIG.owner.toLowerCase()}.github.io/${GITHUB_MUSIC_CONFIG.repo}/${encodeURI(cleanPath)}`;
+      }
+      if (downloadUrl) {
+        return encodeURI(downloadUrl);
+      }
+      return `https://raw.githubusercontent.com/${GITHUB_MUSIC_CONFIG.owner}/${GITHUB_MUSIC_CONFIG.repo}/${GITHUB_MUSIC_CONFIG.branch}/${encodeURI(cleanPath)}`;
+    }
 
     function setStatusMessage(message, type = "info") {
       const statusText = document.getElementById("statusText");
@@ -73,6 +106,104 @@
 
     function estimateBase64Kb(dataUrl = "") {
       return Math.round((dataUrl.length * 0.75) / 1024);
+    }
+
+    // ==========================================
+    // ดึงรายชื่อไฟล์เพลงจาก GitHub Repo อัตโนมัติ
+    // ==========================================
+    window.loadGitHubMusicList = async function () {
+      const selectEl = document.getElementById("githubMusicSelect");
+      const urlInput = document.getElementById("musicUrlInput");
+      const infoEl = document.getElementById("githubMusicInfo");
+
+      const cleanPath = GITHUB_MUSIC_CONFIG.path.replace(/^\/+|\/+$/g, "");
+      const apiUrl = `https://api.github.com/repos/${GITHUB_MUSIC_CONFIG.owner}/${GITHUB_MUSIC_CONFIG.repo}/contents/${cleanPath}?ref=${GITHUB_MUSIC_CONFIG.branch}`;
+
+      infoEl.classList.remove("hidden", "text-rose-400", "text-emerald-400");
+      infoEl.classList.add("text-amber-400");
+      infoEl.innerText = "กำลังดึงรายชื่อไฟล์เพลงจาก GitHub...";
+
+      try {
+        const res = await fetch(apiUrl, { cache: "no-store" });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const items = await res.json();
+        const audioExts = [".mp3", ".ogg", ".wav", ".m4a", ".aac"];
+        const audioFiles = Array.isArray(items)
+          ? items.filter((item) => item.type === "file" && audioExts.some((ext) => item.name.toLowerCase().endsWith(ext)))
+          : [];
+
+        const currentUrl = urlInput.value.trim() || savedMusicUrlFromDb;
+        selectEl.innerHTML = `<option value="">-- เลือกไฟล์เพลงจาก GitHub (${audioFiles.length} ไฟล์) --</option>`;
+
+        let matchedValue = "";
+        for (const file of audioFiles) {
+          const directUrl = buildGitHubAudioUrl(file.name, file.download_url);
+          const opt = document.createElement("option");
+          opt.value = directUrl;
+          opt.textContent = `${file.name} (${(file.size / (1024 * 1024)).toFixed(2)} MB)`;
+          if (currentUrl && normalizeAudioUrl(currentUrl) === directUrl) {
+            matchedValue = directUrl;
+          }
+          selectEl.appendChild(opt);
+        }
+
+        const customOpt = document.createElement("option");
+        customOpt.value = "__custom__";
+        customOpt.textContent = "กรอกลิงก์ไฟล์เสียงเอง (Custom URL)";
+        selectEl.appendChild(customOpt);
+
+        if (matchedValue) {
+          selectEl.value = matchedValue;
+        } else if (currentUrl) {
+          selectEl.value = "__custom__";
+        }
+
+        infoEl.classList.remove("text-amber-400");
+        infoEl.classList.add("text-emerald-400");
+        infoEl.innerText = audioFiles.length > 0
+          ? `พบไฟล์เพลงใน GitHub ${audioFiles.length} ไฟล์ เลือกเพลงแล้วกด "บันทึกเพลง" ได้เลยค่ะ`
+          : "ไม่พบไฟล์เพลง (.mp3/.ogg/.wav/.m4a) ในโฟลเดอร์ GitHub ที่ตั้งค่าไว้ค่ะ";
+      } catch (err) {
+        console.error("GitHub Music Fetch Error:", err);
+        infoEl.classList.remove("text-amber-400");
+        infoEl.classList.add("text-rose-400");
+        infoEl.innerText = `ดึงรายชื่อเพลงจาก GitHub ไม่สำเร็จ (${err.message}) สามารถกรอกลิงก์ตรงด้านล่างได้ตามปกติค่ะ`;
+      }
+    };
+
+    window.onGitHubMusicSelectChange = function () {
+      const selectEl = document.getElementById("githubMusicSelect");
+      const urlInput = document.getElementById("musicUrlInput");
+      if (selectEl.value && selectEl.value !== "__custom__") {
+        urlInput.value = selectEl.value;
+        applyAudioSource(selectEl.value, false);
+      }
+    };
+
+    function applyAudioSource(rawUrl, shouldAutoPlayIfDisplay = false) {
+      const formattedUrl = normalizeAudioUrl(rawUrl);
+      if (!formattedUrl) {
+        bgMusic.pause();
+        bgMusic.removeAttribute("src");
+        bgMusic.load();
+        isMusicPlaying = false;
+        updateMusicBtn();
+        return;
+      }
+
+      if (bgMusic.src !== formattedUrl) {
+        bgMusic.src = formattedUrl;
+        bgMusic.load();
+      }
+
+      if (shouldAutoPlayIfDisplay && !document.getElementById("displaySection").classList.contains("hidden")) {
+        bgMusic.play().then(() => {
+          isMusicPlaying = true;
+          updateMusicBtn();
+        }).catch((e) => console.log("Autoplay prevented:", e));
+      }
     }
 
     // ==========================================
@@ -129,6 +260,7 @@
         adminWorkspace.classList.remove("hidden");
         userInfoBar.classList.remove("hidden");
         currentUserEmail.innerText = user.email || "Admin";
+        window.loadGitHubMusicList();
       } else {
         loginCard.classList.remove("hidden");
         adminWorkspace.classList.add("hidden");
@@ -255,22 +387,25 @@
     };
 
     // ฟังก์ชันบันทึก URL เพลง
-    window.saveMusicUrl = async function() {
+    window.saveMusicUrl = async function () {
       if (!currentUser) {
         alert("กรุณา Login บัญชี Admin ก่อนบันทึกค่ะ");
         return;
       }
-      const url = document.getElementById("musicUrlInput").value.trim();
+      const rawUrl = document.getElementById("musicUrlInput").value.trim();
+      const formattedUrl = normalizeAudioUrl(rawUrl);
       const saveBtn = document.getElementById("saveMusicBtn");
       const statusText = document.getElementById("musicStatusText");
-      
+
       saveBtn.disabled = true;
       try {
         await setDoc(doc(db, "settings", "tv_config"), {
-          musicUrl: url,
+          musicUrl: formattedUrl,
           updatedAt: serverTimestamp()
         }, { merge: true });
-        statusText.innerText = "บันทึกลิงก์เพลงเรียบร้อยแล้วค่ะ เพลงจะเล่นอัตโนมัติเมื่อเปิดหน้าจอทีวี";
+        document.getElementById("musicUrlInput").value = formattedUrl;
+        applyAudioSource(formattedUrl, true);
+        statusText.innerText = "บันทึกลิงก์เพลงเรียบร้อยแล้วค่ะ เพลงจะเล่นวนอัตโนมัติเมื่อเปิดหน้าจอทีวี";
         statusText.classList.remove("hidden");
         setTimeout(() => statusText.classList.add("hidden"), 4000);
       } catch (error) {
@@ -286,17 +421,10 @@
       if (docSnap.exists()) {
         const data = docSnap.data();
         if (data.musicUrl) {
-          document.getElementById("musicUrlInput").value = data.musicUrl;
-          if (bgMusic.src !== data.musicUrl) {
-            bgMusic.src = data.musicUrl;
-            // หากกำลังอยู่ในโหมดแสดงผล ให้ลองเล่นเพลงทันทีเมื่อลิงก์เปลี่ยน
-            if (!document.getElementById("displaySection").classList.contains("hidden")) {
-              bgMusic.play().then(() => {
-                isMusicPlaying = true;
-                updateMusicBtn();
-              }).catch(e => console.log("Autoplay prevented on url change:", e));
-            }
-          }
+          savedMusicUrlFromDb = data.musicUrl;
+          const urlInput = document.getElementById("musicUrlInput");
+          if (urlInput) urlInput.value = data.musicUrl;
+          applyAudioSource(data.musicUrl, true);
         }
       }
     });
@@ -482,14 +610,25 @@
     }
 
     // จัดการปุ่มเปิด/ปิดเพลง
-    window.toggleMusic = function() {
+    window.toggleMusic = function () {
+      const inputVal = normalizeAudioUrl(document.getElementById("musicUrlInput")?.value || savedMusicUrlFromDb);
+      if (inputVal && bgMusic.src !== inputVal) {
+        bgMusic.src = inputVal;
+        bgMusic.load();
+      }
+
+      if (!bgMusic.src) {
+        alert("ยังไม่ได้เลือกลิงก์เพลงค่ะ กรุณาเลือกหรือกรอกลิงก์เพลงก่อนนะคะ");
+        return;
+      }
+
       if (bgMusic.paused) {
         bgMusic.play().then(() => {
           isMusicPlaying = true;
           updateMusicBtn();
-        }).catch(e => {
+        }).catch((e) => {
           console.error("Play error:", e);
-          alert("ไม่สามารถเล่นเพลงได้ กรุณาตรวจสอบลิงก์หรือการอนุญาตของเบราว์เซอร์");
+          alert("ไม่สามารถเล่นเพลงได้ กรุณาตรวจสอบลิงก์ไฟล์เสียงหรือสิทธิ์การเข้าถึงไฟล์บน GitHub ค่ะ");
         });
       } else {
         bgMusic.pause();
@@ -500,12 +639,23 @@
 
     function updateMusicBtn() {
       const btn = document.getElementById("musicToggleBtn");
+      const adminBtn = document.getElementById("adminMusicPreviewBtn");
       if (isMusicPlaying) {
-        btn.innerHTML = "🔇 ปิดเสียง";
-        btn.classList.add("text-amber-400");
+        if (btn) {
+          btn.innerHTML = "🔇 ปิดเสียง";
+          btn.classList.add("text-amber-400");
+        }
+        if (adminBtn) {
+          adminBtn.innerHTML = "⏹ หยุดฟังเพลง";
+        }
       } else {
-        btn.innerHTML = "🔊 เปิดเสียง";
-        btn.classList.remove("text-amber-400");
+        if (btn) {
+          btn.innerHTML = "🔊 เปิดเสียง";
+          btn.classList.remove("text-amber-400");
+        }
+        if (adminBtn) {
+          adminBtn.innerHTML = "▶ ทดลองเล่นเพลง";
+        }
       }
     }
 
@@ -520,12 +670,16 @@
         if (!document.fullscreenElement) {
           document.documentElement.requestFullscreen().catch(() => {});
         }
-        // พยายามเล่นเพลงเมื่อเข้าสู่โหมดแสดงผล (การคลิกปุ่มนี้ถือเป็น User Interaction จึงผ่านกฎ Autoplay ของเบราว์เซอร์)
-        if (bgMusic.src) {
+        const activeUrl = normalizeAudioUrl(document.getElementById("musicUrlInput")?.value || savedMusicUrlFromDb);
+        if (activeUrl) {
+          if (bgMusic.src !== activeUrl) {
+            bgMusic.src = activeUrl;
+            bgMusic.load();
+          }
           bgMusic.play().then(() => {
             isMusicPlaying = true;
             updateMusicBtn();
-          }).catch(e => {
+          }).catch((e) => {
             console.log("Autoplay prevented until user interaction:", e);
           });
         }
@@ -537,7 +691,6 @@
         if (document.fullscreenElement) {
           document.exitFullscreen().catch(() => {});
         }
-        // หยุดเพลงเมื่อกลับหน้า Admin (หรือจะลบออกถ้าต้องการให้เล่นต่อเนื่อง)
         bgMusic.pause();
         isMusicPlaying = false;
         updateMusicBtn();
@@ -551,8 +704,8 @@
 </head>
 <body class="bg-slate-950 text-slate-100 min-h-screen">
 
-  <!-- Audio Element for Background Music (ซ่อนอยู่) -->
-  <audio id="bgMusic" loop></audio>
+  <!-- Audio Element for Background Music (ซ่อนอยู่ และเล่นวนอัตโนมัติ) -->
+  <audio id="bgMusic" loop preload="auto"></audio>
 
   <!-- Admin Panel -->
   <div id="adminSection" class="max-w-6xl mx-auto p-6 md:p-10">
@@ -599,19 +752,38 @@
 
     <!-- Admin Workspace -->
     <div id="adminWorkspace" class="hidden">
-      
-      <!-- ส่วนตั้งค่าเพลง -->
+
+      <!-- ส่วนตั้งค่าเพลงจาก GitHub -->
       <div class="bg-slate-900 p-6 md:p-8 rounded-3xl border border-slate-800 mb-10 shadow-2xl">
-        <h2 class="text-xl font-semibold mb-3 text-amber-300">🎵 ตั้งค่าเพลงพื้นหลัง (Background Music)</h2>
-        <div class="flex flex-col sm:flex-row gap-4 items-center">
-          <input type="text" id="musicUrlInput" placeholder="วางลิงก์ไฟล์เพลง .mp3 โดยตรงที่นี่ (เช่น https://example.com/song.mp3)"
-                 class="w-full bg-slate-950 border border-slate-800 focus:border-amber-500 rounded-xl px-4 py-3 text-sm text-slate-100 outline-none transition">
-          <button onclick="window.saveMusicUrl()" id="saveMusicBtn" class="w-full sm:w-auto bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-8 py-3.5 rounded-2xl transition whitespace-nowrap shadow-lg shadow-emerald-600/20 disabled:opacity-50">
-            บันทึกเพลง
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
+          <h2 class="text-xl font-semibold text-amber-300">🎵 ตั้งค่าเพลงพื้นหลัง (ดึงจาก GitHub: MGUBON69/customer2)</h2>
+          <button type="button" onclick="window.loadGitHubMusicList()" class="bg-slate-800 hover:bg-slate-700 text-amber-300 text-xs font-semibold px-3.5 py-2 rounded-xl border border-slate-700 transition self-start sm:self-auto">
+            🔄 รีเฟรชรายชื่อเพลงจาก GitHub
           </button>
         </div>
-        <p class="text-xs text-slate-400 mt-3">
-          💡 หมายเหตุ: ควรใช้ลิงก์ไฟล์เสียงโดยตรง (.mp3) จากแหล่งที่เชื่อถือได้ เพื่อหลีกเลี่ยงปัญหาขนาดไฟล์เกินขีดจำกัด 1MB ของเอกสาร Firestore
+
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center mb-3">
+          <div class="lg:col-span-5">
+            <select id="githubMusicSelect" onchange="window.onGitHubMusicSelectChange()"
+                    class="w-full bg-slate-950 border border-slate-800 focus:border-amber-500 rounded-xl px-4 py-3 text-sm text-slate-100 outline-none transition">
+              <option value="">-- กำลังโหลดรายชื่อเพลงจาก GitHub... --</option>
+            </select>
+          </div>
+          <div class="lg:col-span-7 flex flex-col sm:flex-row gap-3">
+            <input type="text" id="musicUrlInput" placeholder="ลิงก์ไฟล์เพลง (.mp3) หรือเลือกจากรายการด้านซ้าย"
+                   class="w-full bg-slate-950 border border-slate-800 focus:border-amber-500 rounded-xl px-4 py-3 text-sm text-slate-100 outline-none transition">
+            <button type="button" id="adminMusicPreviewBtn" onclick="window.toggleMusic()" class="bg-slate-800 hover:bg-slate-700 text-slate-100 font-semibold px-4 py-3 rounded-2xl transition whitespace-nowrap border border-slate-700">
+              ▶ ทดลองเล่นเพลง
+            </button>
+            <button type="button" onclick="window.saveMusicUrl()" id="saveMusicBtn" class="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-6 py-3 rounded-2xl transition whitespace-nowrap shadow-lg shadow-emerald-600/20 disabled:opacity-50">
+              บันทึกเพลง
+            </button>
+          </div>
+        </div>
+
+        <p id="githubMusicInfo" class="text-xs text-slate-400 mt-2 hidden"></p>
+        <p class="text-xs text-slate-400 mt-2">
+          💡 ระบบจะดึงไฟล์เสียงใน Repo <span class="text-slate-200 font-medium">MGUBON69/customer2</span> อัตโนมัติ และเล่นวนซ้ำ (<span class="text-slate-200 font-medium">loop</span>) ต่อเนื่องบนจอทีวีค่ะ
         </p>
         <p id="musicStatusText" class="text-sm text-emerald-400 mt-2 hidden font-medium"></p>
       </div>
